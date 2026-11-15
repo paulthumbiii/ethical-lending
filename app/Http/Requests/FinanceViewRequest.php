@@ -20,7 +20,7 @@ final class FinanceViewRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'tab'     => ['nullable', Rule::in(['journal', 'trial', 'excise', 'mpesa'])],
+            'tab'     => ['nullable', Rule::in(['journal', 'trial', 'excise', 'mpesa', 'payouts'])],
             'source'  => ['nullable', Rule::in(['c2b', 'stk', 'b2c'])],
             'status'  => ['nullable', Rule::in(['all', 'accrued', 'remitted'])],
             'from'    => ['nullable', 'date'],

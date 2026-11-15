@@ -2,10 +2,19 @@
     @php
         $kes = fn ($v): string => 'KES ' . number_format((float) $v, 2);
         $inputClass = 'rounded border border-line bg-white px-2 py-1 text-sm';
+        $userCanResolve = auth()->user()?->hasAnyRole(\App\Enums\UserRole::approvers());
     @endphp
 
     <div class="space-y-4">
-        <x-page-header subtitle="A read-only view of the books. Nothing on this page can post, close a period or remit tax." />
+        @if (session('status'))
+            <div class="rounded-lg border border-brand-500 bg-brand-50 px-4 py-3 text-sm text-brand-900" role="status">{{ session('status') }}</div>
+        @endif
+
+        @error('resolution')
+            <div class="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800" role="alert">{{ $message }}</div>
+        @enderror
+
+        <x-page-header subtitle="Double-entry ledger, trial balance, statutory excise accounting, and payment gateways." />
 
         <x-tabs :tabs="$tabs" :active="$tab" />
 
@@ -245,6 +254,103 @@
             @endif
 
             <x-pager :paginator="$mpesaRows" />
+        @endif
+
+        {{-- ================= STUCK PAYOUTS ================= --}}
+        @if ($tab === 'payouts')
+            <x-card title="Stuck payouts resolution desk">
+                <p class="text-sm text-muted">
+                    B2C payout requests that timed out at Safaricom or whose callbacks dropped while in <strong>initiated</strong> status.
+                    Finance officers and lender admins can investigate against Safaricom portal statements, mark un-sent payouts as failed to release the double-send hold, or manually reconcile confirmed deliveries with their M-Pesa transaction receipt.
+                </p>
+            </x-card>
+
+            <x-data-table
+                :headings="['ID', 'Loan', 'Borrower', 'Recipient', 'Amount', 'Initiated', 'Originator Conv.', 'Actions']"
+                :is-empty="$stuckRows->isEmpty()"
+                empty-title="No stuck payouts"
+                empty-text="All B2C payouts have been resolved. No requests are currently waiting in initiated status."
+            >
+                @foreach ($stuckRows as $r)
+                    <tr class="align-top" x-data="{ action: null }">
+                        <td class="px-4 py-3 font-medium tabular-nums">{{ $r->id }}</td>
+                        <td class="px-4 py-3 font-medium">
+                            @if ($r->loan)
+                                <a href="{{ route('lender.loans.show', $r->loan) }}" class="text-brand-700 underline">{{ $r->loan->loan_number }}</a>
+                            @else
+                                —
+                            @endif
+                        </td>
+                        <td class="px-4 py-3">{{ $r->loan?->borrower?->full_name ?? '—' }}</td>
+                        <td class="px-4 py-3 tabular-nums">{{ $r->recipient_phone }}</td>
+                        <td class="px-4 py-3 tabular-nums font-medium">{{ $kes($r->amount) }}</td>
+                        <td class="px-4 py-3 whitespace-nowrap text-xs">
+                            {{ $r->created_at?->format('d M Y H:i') }}
+                            <span class="block text-muted">({{ $r->created_at?->diffForHumans() }})</span>
+                        </td>
+                        <td class="px-4 py-3 font-mono text-xs text-muted">{{ $r->originator_conversation_id }}</td>
+                        <td class="px-4 py-3 text-xs">
+                            @if ($userCanResolve)
+                                <div class="space-y-2">
+                                    <div class="flex items-center gap-2">
+                                        <button type="button" x-on:click="action = (action === 'reconcile' ? null : 'reconcile')"
+                                                class="rounded bg-emerald-600 px-2 py-1 font-medium text-white hover:bg-emerald-700">Reconcile</button>
+                                        <button type="button" x-on:click="action = (action === 'fail' ? null : 'fail')"
+                                                class="rounded border border-rose-300 bg-rose-50 px-2 py-1 font-medium text-rose-800 hover:bg-rose-100">Mark Failed</button>
+                                    </div>
+
+                                    {{-- Reconcile Form --}}
+                                    <div x-show="action === 'reconcile'" x-cloak class="mt-2 rounded border border-line bg-paper p-3 text-ink">
+                                        <form method="POST" action="{{ route('lender.finance.payouts.reconcile', $r) }}"
+                                              x-on:submit="if (! confirm('Confirm manual reconciliation for KES {{ $r->amount }} on Loan {{ $r->loan?->loan_number }}? This will disburse the loan and debit the ledger.')) $event.preventDefault()">
+                                            @csrf
+                                            <div class="space-y-2">
+                                                <div>
+                                                    <label class="block font-medium">Safaricom Receipt code</label>
+                                                    <input name="transaction_id" type="text" placeholder="e.g. QHD7823HG1" required
+                                                           class="mt-1 w-full rounded border border-line bg-white px-2 py-1 uppercase">
+                                                </div>
+                                                <div>
+                                                    <label class="block font-medium">Resolution notes</label>
+                                                    <input name="reason" type="text" placeholder="e.g. Verified delivered on Safaricom statement" required
+                                                           class="mt-1 w-full rounded border border-line bg-white px-2 py-1">
+                                                </div>
+                                                <div class="flex justify-end gap-2 pt-1">
+                                                    <button type="button" x-on:click="action = null" class="rounded px-2 py-1 text-muted hover:text-ink">Cancel</button>
+                                                    <x-button type="submit">Complete Payout</x-button>
+                                                </div>
+                                            </div>
+                                        </form>
+                                    </div>
+
+                                    {{-- Mark Failed Form --}}
+                                    <div x-show="action === 'fail'" x-cloak class="mt-2 rounded border border-line bg-paper p-3 text-ink">
+                                        <form method="POST" action="{{ route('lender.finance.payouts.fail', $r) }}"
+                                              x-on:submit="if (! confirm('Mark this payout as failed? This will release the double-send hold so the payout can be retried.')) $event.preventDefault()">
+                                            @csrf
+                                            <div class="space-y-2">
+                                                <div>
+                                                    <label class="block font-medium">Reason for marking failed</label>
+                                                    <input name="reason" type="text" placeholder="e.g. Confirmed un-delivered at Safaricom; release hold to retry" required
+                                                           class="mt-1 w-full rounded border border-line bg-white px-2 py-1">
+                                                </div>
+                                                <div class="flex justify-end gap-2 pt-1">
+                                                    <button type="button" x-on:click="action = null" class="rounded px-2 py-1 text-muted hover:text-ink">Cancel</button>
+                                                    <x-button type="submit" variant="secondary">Confirm Failure</x-button>
+                                                </div>
+                                            </div>
+                                        </form>
+                                    </div>
+                                </div>
+                            @else
+                                <span class="text-muted">Awaiting finance officer</span>
+                            @endif
+                        </td>
+                    </tr>
+                @endforeach
+            </x-data-table>
+
+            <x-pager :paginator="$stuckRows" />
         @endif
     </div>
 </x-layouts.lender>

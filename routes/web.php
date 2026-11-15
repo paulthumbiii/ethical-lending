@@ -23,6 +23,7 @@ use App\Http\Controllers\Lender\LoanDisbursementController;
 use App\Http\Controllers\Lender\LoanWriteOffController;
 use App\Http\Controllers\Lender\MakerCheckerController;
 use App\Http\Controllers\Lender\StatementReviewController;
+use App\Http\Controllers\Lender\StuckPayoutResolutionController;
 use Illuminate\Support\Facades\Route;
 use Spatie\Permission\Middleware\PermissionMiddleware;
 use Spatie\Permission\Middleware\RoleMiddleware;
@@ -118,6 +119,15 @@ Route::middleware(['auth', RoleMiddleware::class . ':' . UserRole::staffPipe()])
                             ->middleware('throttle:20,1')
                             ->name('promises.store');
                     });
+            });
+
+        // Payout resolution: approvers only (finance_officer, lender_admin).
+        Route::middleware(RoleMiddleware::class . ':' . UserRole::approversPipe())
+            ->prefix('finance/payouts')
+            ->name('finance.payouts.')
+            ->group(function () {
+                Route::post('/{disbursement}/fail', [StuckPayoutResolutionController::class, 'markFailed'])->name('fail');
+                Route::post('/{disbursement}/reconcile', [StuckPayoutResolutionController::class, 'reconcile'])->name('reconcile');
             });
     });
 

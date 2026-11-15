@@ -16,7 +16,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Read-only finance views: journal, trial balance, excise payable, M-Pesa.
+ * Read-only finance views: journal, trial balance, excise payable, M-Pesa, stuck payouts.
  * Gated by the finance.view permission on the route.
  */
 final class FinanceController extends Controller
@@ -26,10 +26,11 @@ final class FinanceController extends Controller
         $tab = $request->tab();
 
         $data = match ($tab) {
-            'trial'  => $this->trialBalance($request),
-            'excise' => $this->excise($request),
-            'mpesa'  => $this->mpesa($request),
-            default  => $this->journal($request),
+            'trial'   => $this->trialBalance($request),
+            'excise'  => $this->excise($request),
+            'mpesa'   => $this->mpesa($request),
+            'payouts' => $this->stuckPayouts($request),
+            default   => $this->journal($request),
         };
 
         return view('lender.finance.index', array_merge($data, [
@@ -39,6 +40,7 @@ final class FinanceController extends Controller
                 'trial'   => 'Trial balance',
                 'excise'  => 'Excise payable',
                 'mpesa'   => 'M-Pesa',
+                'payouts' => 'Stuck payouts',
             ],
             'sources'  => ['c2b' => 'Paybill (C2B)', 'stk' => 'STK requests', 'b2c' => 'Payouts (B2C)'],
             'accounts' => ChartOfAccount::query()->orderBy('account_code')->get(['account_code', 'account_name']),
@@ -192,6 +194,25 @@ final class FinanceController extends Controller
         };
 
         return ['source' => $source, 'mpesaRows' => $rows];
+    }
+
+    /**
+     * Payouts stuck in 'initiated' waiting for an M-Pesa response or resolution.
+     *
+     * @return array<string, mixed>
+     */
+    private function stuckPayouts(FinanceViewRequest $request): array
+    {
+        $stuckRows = MpesaB2cDisbursement::query()
+            ->with(['loan.borrower'])
+            ->leftJoin('loans', 'loans.id', '=', 'mpesa_b2c_disbursements.loan_id')
+            ->select('mpesa_b2c_disbursements.*', 'loans.loan_number')
+            ->where('mpesa_b2c_disbursements.status', 'initiated')
+            ->orderBy('mpesa_b2c_disbursements.id')
+            ->paginate(25)
+            ->withQueryString();
+
+        return ['stuckRows' => $stuckRows];
     }
 
     /**
