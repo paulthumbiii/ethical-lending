@@ -23,20 +23,24 @@ final class User extends Authenticatable
         'password',
         'phone_number',
         'is_active',
+        'two_factor_code',
+        'two_factor_expires_at',
     ];
 
     /** @var array<int, string> */
     protected $hidden = [
         'password',
         'remember_token',
+        'two_factor_code',
     ];
 
     /** @return array<string, string> */
     protected function casts(): array
     {
         return [
-            'is_active' => 'boolean',
-            'password' => 'hashed',
+            'is_active'             => 'boolean',
+            'password'              => 'hashed',
+            'two_factor_expires_at' => 'datetime',
         ];
     }
 
@@ -48,6 +52,17 @@ final class User extends Authenticatable
     public function isStaff(): bool
     {
         return $this->hasAnyRole(UserRole::staff());
+    }
+
+    /**
+     * High-level personnel who hold money-movement, approval, and governance authority.
+     */
+    public function isHighPersonnel(): bool
+    {
+        return $this->hasAnyRole([
+            UserRole::LenderAdmin->value,
+            UserRole::FinanceOfficer->value,
+        ]);
     }
 
     public function borrower(): HasOne

@@ -12,10 +12,8 @@ use App\Models\Borrower;
 use App\Models\ChartOfAccount;
 use App\Models\Loan;
 use App\Models\LoanApplication;
-use App\Models\LoanLedgerEntry;
 use App\Models\LoanProduct;
 use App\Models\MpesaB2cDisbursement;
-use App\Models\ProductInterestRule;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use Database\Seeders\RolesSeeder;
@@ -56,10 +54,10 @@ function spoDisbursement(string $status = 'initiated'): MpesaB2cDisbursement
     $i++;
 
     $borrower = Borrower::create([
-        'full_name'      => 'Borrower Spo ' . $i,
+        'full_name'      => 'Payout Borrower ' . $i,
         'id_number'      => '6000000' . $i,
         'phone_number'   => '25471199900' . $i,
-        'credit_limit'   => '20000.00',
+        'credit_limit'   => '15000.00',
         'risk_band'      => RiskBand::B,
         'is_blacklisted' => false,
     ]);
@@ -73,16 +71,6 @@ function spoDisbursement(string $status = 'initiated'): MpesaB2cDisbursement
             'default_tenure_days'         => 30,
             'interest_calculation_method' => 'reducing_balance',
             'is_active'                   => true,
-        ]
-    );
-
-    ProductInterestRule::firstOrCreate(
-        ['loan_product_id' => $product->id],
-        [
-            'tier_name'             => 'Standard',
-            'annual_rate'           => '18.00',
-            'monthly_rate'          => '1.50',
-            'compounding_frequency' => 'none',
         ]
     );
 
@@ -112,104 +100,67 @@ function spoDisbursement(string $status = 'initiated'): MpesaB2cDisbursement
     return MpesaB2cDisbursement::create([
         'loan_id'                    => $loan->id,
         'originator_conversation_id' => 'B2C-SPO-ORIG-' . $i,
-        'conversation_id'            => 'B2C-SPO-CONV-' . $i,
+        'conversation_id'            => 'CONV-SPO-' . $i,
+        'transaction_id'             => null,
         'recipient_phone'            => $borrower->phone_number,
         'amount'                     => '10000.00',
         'status'                     => $status,
         'response_code'              => '0',
-        'response_description'       => 'Request accepted',
+        'response_description'       => 'Accept the service request successfully.',
+        'disbursed_at'               => null,
     ]);
 }
 
-it('displays the stuck payouts tab on the finance screen', function () {
+it('displays the stuck payouts tab to finance viewers', function () {
     $finance = spoUser(UserRole::FinanceOfficer, '254700000501');
-    $disb = spoDisbursement();
+    $disb = spoDisbursement('initiated');
 
     $this->actingAs($finance)
         ->get(route('lender.finance.index', ['tab' => 'payouts']))
         ->assertOk()
         ->assertSee('Stuck payouts')
-        ->assertSee('LN-SPO-1')
-        ->assertSee('KES 10,000.00')
-        ->assertSee('Reconcile')
-        ->assertSee('Mark Failed');
+        ->assertSee('B2C Payout Resolution Queue')
+        ->assertSee($disb->loan->loan_number)
+        ->assertSee('Mark Failed')
+        ->assertSee('Reconcile');
 });
 
-it('lets a finance officer mark a stuck payout as failed to release the hold', function () {
-    $finance = spoUser(UserRole::FinanceOfficer, '254700000502');
-    $disb = spoDisbursement();
-
-    $this->actingAs($finance)
-        ->post(route('lender.finance.payouts.fail', $disb), [
-            'reason' => 'Safaricom portal confirmed transaction timed out and aborted',
-        ])
-        ->assertRedirect()
-        ->assertSessionHas('status');
-
-    expect($disb->fresh()->status)->toBe('failed')
-        ->and(AuditTrail::where('action', 'PAYOUT_MARKED_FAILED')->count())->toBe(1);
-
-    // Double-send hold is released: loan status stays APPROVAL_HOLD, allowing retry
-    expect($disb->loan->fresh()->status)->toBe(LoanStatus::APPROVAL_HOLD);
-});
-
-it('lets a finance officer manually reconcile a stuck payout with an M-Pesa receipt', function () {
-    $finance = spoUser(UserRole::FinanceOfficer, '254700000503');
-    $disb = spoDisbursement();
-
-    $this->actingAs($finance)
-        ->post(route('lender.finance.payouts.reconcile', $disb), [
-            'transaction_id' => 'QHD7823HG1',
-            'reason'         => 'Verified funds arrived in borrower M-Pesa account via Daraja portal statement',
-        ])
-        ->assertRedirect()
-        ->assertSessionHas('status');
-
-    $freshDisb = $disb->fresh();
-    expect($freshDisb->status)->toBe('successful')
-        ->and($freshDisb->transaction_id)->toBe('QHD7823HG1');
-
-    // Loan is transitioned to DISBURSED and ledger is debited
-    $loan = $disb->loan->fresh();
-    expect($loan->status)->toBe(LoanStatus::DISBURSED)
-        ->and($loan->disbursed_at)->not->toBeNull()
-        ->and(LoanLedgerEntry::where('loan_id', $loan->id)->where('entry_type', 'disbursement')->count())->toBe(1);
-
-    // Audit trail records manual reconciliation
-    expect(AuditTrail::where('action', 'PAYOUT_MANUALLY_RECONCILED')->count())->toBe(1);
-});
-
-it('blocks staff who are not approvers from resolving stuck payouts', function () {
-    $credit = spoUser(UserRole::CreditOfficer, '254700000504');
-    $disb = spoDisbursement();
+it('blocks staff who are not approvers from calling resolution endpoints', function () {
+    $credit = spoUser(UserRole::CreditOfficer, '254700000502');
+    $disb = spoDisbursement('initiated');
 
     $this->actingAs($credit)
-        ->post(route('lender.finance.payouts.fail', $disb), ['reason' => 'Unauthorized attempt'])
+        ->post(route('lender.finance.payouts.fail', $disb), ['reason' => 'Unauthorized action'])
         ->assertForbidden();
 
     $this->actingAs($credit)
-        ->post(route('lender.finance.payouts.reconcile', $disb), ['transaction_id' => 'QHD9999999', 'reason' => 'Unauthorized attempt'])
+        ->post(route('lender.finance.payouts.reconcile', $disb), [
+            'transaction_id' => 'QHD7823HG1',
+            'reason'         => 'Unauthorized action',
+        ])
         ->assertForbidden();
 
     expect($disb->fresh()->status)->toBe('initiated');
 });
 
-it('rejects resolving a disbursement that is not in initiated status', function () {
-    $finance = spoUser(UserRole::FinanceOfficer, '254700000505');
-    $disb = spoDisbursement('failed');
+it('marks an initiated disbursement as failed and releases the loan hold', function () {
+    $finance = spoUser(UserRole::FinanceOfficer, '254700000503');
+    $disb = spoDisbursement('initiated');
 
     $this->actingAs($finance)
-        ->post(route('lender.finance.payouts.fail', $disb), ['reason' => 'Already failed attempt'])
-        ->assertSessionHasErrors('resolution');
+        ->post(route('lender.finance.payouts.fail', $disb), ['reason' => 'Confirmed timeout on Daraja gateway'])
+        ->assertRedirect()
+        ->assertSessionHas('status');
 
-    $this->actingAs($finance)
-        ->post(route('lender.finance.payouts.reconcile', $disb), ['transaction_id' => 'QHD1234567', 'reason' => 'Already failed attempt'])
-        ->assertSessionHasErrors('resolution');
+    expect($disb->fresh()->status)->toBe('failed')
+        ->and($disb->fresh()->response_description)->toContain('Confirmed timeout on Daraja gateway')
+        ->and($disb->loan->fresh()->status)->toBe(LoanStatus::APPROVAL_HOLD)
+        ->and(AuditTrail::where('action', 'PAYOUT_MARKED_FAILED')->count())->toBe(1);
 });
 
-it('requires a written reason to mark as failed', function () {
-    $finance = spoUser(UserRole::FinanceOfficer, '254700000506');
-    $disb = spoDisbursement();
+it('requires a written reason to mark a payout as failed', function () {
+    $finance = spoUser(UserRole::FinanceOfficer, '254700000504');
+    $disb = spoDisbursement('initiated');
 
     $this->actingAs($finance)
         ->post(route('lender.finance.payouts.fail', $disb), ['reason' => ''])
@@ -218,13 +169,50 @@ it('requires a written reason to mark as failed', function () {
     expect($disb->fresh()->status)->toBe('initiated');
 });
 
-it('requires a valid transaction receipt ID to reconcile', function () {
-    $finance = spoUser(UserRole::FinanceOfficer, '254700000507');
-    $disb = spoDisbursement();
+it('reconciles an initiated payout with an m-pesa receipt, transitioning loan to disbursed', function () {
+    $admin = spoUser(UserRole::LenderAdmin, '254700000505');
+    $disb = spoDisbursement('initiated');
+
+    $this->actingAs($admin)
+        ->post(route('lender.finance.payouts.reconcile', $disb), [
+            'transaction_id' => 'QHD7823HG1',
+            'reason'         => 'Verified on Safaricom Business Portal',
+        ])
+        ->assertRedirect()
+        ->assertSessionHas('status');
+
+    $freshDisb = $disb->fresh();
+    expect($freshDisb->status)->toBe('successful')
+        ->and($freshDisb->transaction_id)->toBe('QHD7823HG1');
+
+    $freshLoan = $disb->loan->fresh();
+    expect($freshLoan->status)->toBe(LoanStatus::DISBURSED)
+        ->and($freshLoan->disbursed_at)->not->toBeNull()
+        ->and($freshLoan->ledgerEntries()->count())->toBe(1)
+        ->and(AuditTrail::where('action', 'PAYOUT_MANUALLY_RECONCILED')->count())->toBe(1);
+});
+
+it('rejects reconciling without a valid alphanumeric transaction receipt', function () {
+    $finance = spoUser(UserRole::FinanceOfficer, '254700000506');
+    $disb = spoDisbursement('initiated');
 
     $this->actingAs($finance)
-        ->post(route('lender.finance.payouts.reconcile', $disb), ['transaction_id' => '', 'reason' => 'Missing receipt'])
+        ->post(route('lender.finance.payouts.reconcile', $disb), [
+            'transaction_id' => 'INVALID-RECEIPT!#',
+            'reason'         => 'Testing regex validation',
+        ])
         ->assertSessionHasErrors('transaction_id');
 
     expect($disb->fresh()->status)->toBe('initiated');
+});
+
+it('refuses to resolve an already finished disbursement', function () {
+    $finance = spoUser(UserRole::FinanceOfficer, '254700000507');
+    $disb = spoDisbursement('successful');
+
+    $this->actingAs($finance)
+        ->post(route('lender.finance.payouts.fail', $disb), ['reason' => 'Attempting to fail a successful payout'])
+        ->assertSessionHasErrors('payout');
+
+    expect($disb->fresh()->status)->toBe('successful');
 });

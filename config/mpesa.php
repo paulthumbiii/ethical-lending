@@ -22,21 +22,31 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Business Shortcodes
+    | Business Shortcodes & Initiator
     |--------------------------------------------------------------------------
     */
-    'shortcode'     => env('MPESA_SHORTCODE', '174379'),
-    'b2c_shortcode' => env('MPESA_B2C_SHORTCODE', '600000'),
+    'shortcode'           => env('MPESA_SHORTCODE', '174379'),
+    'b2c_shortcode'       => env('MPESA_B2C_SHORTCODE', '600000'),
+    'initiator_name'      => env('MPESA_INITIATOR_NAME', 'testapi'),
+    'initiator_password'  => env('MPESA_INITIATOR_PASSWORD', ''),
+    'security_credential' => env('MPESA_SECURITY_CREDENTIAL', 'testcredential'),
 
-        /*
+    /*
     |--------------------------------------------------------------------------
-    | STK Push Callback URL
+    | Public X.509 Certificate for Live B2C Encryption
     |--------------------------------------------------------------------------
-    | Public HTTPS address Safaricom calls with the result of a payment prompt.
-    | It must point to POST /api/v1/mpesa/stk-callback on your public domain.
-    | For local testing, use a tunnel such as ngrok.
+    | Path to Safaricom's public production certificate (.cer or .crt).
     */
-    'stk_callback_url' => env('MPESA_STK_CALLBACK_URL', ''),
+    'cert_path' => env('MPESA_CERT_PATH', null),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Callback Webhook Base URL
+    |--------------------------------------------------------------------------
+    | Public HTTPS URL reachable by Safaricom (e.g. ngrok tunnel in development).
+    */
+    'callback_base_url' => env('MPESA_CALLBACK_BASE_URL', env('APP_URL', 'http://127.0.0.1:8000')),
+    'stk_callback_url'  => env('MPESA_STK_CALLBACK_URL', ''),
 
     /*
     |--------------------------------------------------------------------------
@@ -52,7 +62,6 @@ return [
     |--------------------------------------------------------------------------
     | Token Cache Settings
     |--------------------------------------------------------------------------
-    | Cache safety buffer in seconds to refresh before actual expiration.
     */
     'token_cache_buffer_seconds' => 120,
     'http_timeout_seconds'       => 15,

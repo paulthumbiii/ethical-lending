@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Financial;
 
 use App\Models\AuditTrail;
+use App\Models\CollectionAction;
 use App\Models\OutboxEvent;
+use App\Services\Communications\AfricasTalkingSmsService;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -82,6 +84,22 @@ final class TransactionalOutboxService
 
         foreach ($pendingEvents as $event) {
             try {
+                // If it is an automated collections reminder, dispatch to Africa's Talking SMS Gateway
+                if ($event->event_name === 'collection.sms_queued') {
+                    $phone = (string) ($event->payload['phone_number'] ?? '');
+                    $msg   = (string) ($event->payload['message'] ?? '');
+
+                    if ($phone !== '' && $msg !== '') {
+                        $res = app(AfricasTalkingSmsService::class)->send($phone, $msg);
+
+                        if (! empty($event->payload['action_id'])) {
+                            CollectionAction::query()
+                                ->where('id', $event->payload['action_id'])
+                                ->update(['gateway_status' => $res['success'] ? 'sent' : 'failed']);
+                        }
+                    }
+                }
+
                 // Dispatch event through Laravel's Event bus
                 Event::dispatch($event->event_name, [$event->payload]);
 

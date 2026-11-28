@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\Lender;
 
+use App\Enums\UserRole;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\FinanceViewRequest;
 use App\Models\ChartOfAccount;
@@ -16,7 +17,7 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Read-only finance views: journal, trial balance, excise payable, M-Pesa, stuck payouts.
+ * Read-only finance views: journal, trial balance, excise payable, M-Pesa, and stuck payouts.
  * Gated by the finance.view permission on the route.
  */
 final class FinanceController extends Controller
@@ -29,22 +30,25 @@ final class FinanceController extends Controller
             'trial'   => $this->trialBalance($request),
             'excise'  => $this->excise($request),
             'mpesa'   => $this->mpesa($request),
-            'payouts' => $this->stuckPayouts($request),
+            'payouts' => $this->payouts($request),
             default   => $this->journal($request),
         };
 
+        $canResolve = (bool) auth()->user()?->hasAnyRole(UserRole::approvers());
+
         return view('lender.finance.index', array_merge($data, [
-            'tab'      => $tab,
-            'tabs'     => [
+            'tab'        => $tab,
+            'tabs'       => [
                 'journal' => 'Journal',
                 'trial'   => 'Trial balance',
                 'excise'  => 'Excise payable',
                 'mpesa'   => 'M-Pesa',
                 'payouts' => 'Stuck payouts',
             ],
-            'sources'  => ['c2b' => 'Paybill (C2B)', 'stk' => 'STK requests', 'b2c' => 'Payouts (B2C)'],
-            'accounts' => ChartOfAccount::query()->orderBy('account_code')->get(['account_code', 'account_name']),
-            'filters'  => [
+            'sources'    => ['c2b' => 'Paybill (C2B)', 'stk' => 'STK requests', 'b2c' => 'Payouts (B2C)'],
+            'accounts'   => ChartOfAccount::query()->orderBy('account_code')->get(['account_code', 'account_name']),
+            'canResolve' => $canResolve,
+            'filters'    => [
                 'from'    => $request->validated('from'),
                 'to'      => $request->validated('to'),
                 'account' => $request->validated('account'),
@@ -147,8 +151,6 @@ final class FinanceController extends Controller
         $accrued  = $this->money($sums['accrued'] ?? 0);
         $remitted = $this->money($sums['remitted'] ?? 0);
 
-        // Tie-out: everything recorded in the excise ledger should equal what the GL
-        // has credited to account 2030 (KRA Excise Duty Payable).
         $gl = DB::table('journal_items as i')
             ->join('chart_of_accounts as a', 'a.id', '=', 'i.chart_of_account_id')
             ->where('a.account_code', '2030')
@@ -197,22 +199,27 @@ final class FinanceController extends Controller
     }
 
     /**
-     * Payouts stuck in 'initiated' waiting for an M-Pesa response or resolution.
+     * Payouts currently stuck in 'initiated' waiting for confirmation or manual reconciliation.
      *
      * @return array<string, mixed>
      */
-    private function stuckPayouts(FinanceViewRequest $request): array
+    private function payouts(FinanceViewRequest $request): array
     {
         $stuckRows = MpesaB2cDisbursement::query()
             ->with(['loan.borrower'])
             ->leftJoin('loans', 'loans.id', '=', 'mpesa_b2c_disbursements.loan_id')
             ->select('mpesa_b2c_disbursements.*', 'loans.loan_number')
             ->where('mpesa_b2c_disbursements.status', 'initiated')
-            ->orderBy('mpesa_b2c_disbursements.id')
+            ->orderByDesc('mpesa_b2c_disbursements.id')
             ->paginate(25)
             ->withQueryString();
 
-        return ['stuckRows' => $stuckRows];
+        $stuckCount = MpesaB2cDisbursement::query()->where('status', 'initiated')->count();
+
+        return [
+            'stuckRows'  => $stuckRows,
+            'stuckCount' => $stuckCount,
+        ];
     }
 
     /**

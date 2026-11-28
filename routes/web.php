@@ -6,6 +6,7 @@ use App\Enums\StaffPermission;
 use App\Enums\UserRole;
 use App\Http\Controllers\Auth\LoginController;
 use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\TwoFactorChallengeController;
 use App\Http\Controllers\Borrower\ApplicationController;
 use App\Http\Controllers\Borrower\PaymentController;
 use App\Http\Controllers\Borrower\PortalController;
@@ -37,6 +38,10 @@ Route::get('/', function () {
 Route::middleware('guest')->group(function () {
     Route::get('/login', [LoginController::class, 'create'])->name('login');
     Route::post('/login', [LoginController::class, 'store'])->middleware('throttle:5,1')->name('login.store');
+
+    Route::get('/login/two-factor', [TwoFactorChallengeController::class, 'create'])->name('login.two-factor');
+    Route::post('/login/two-factor', [TwoFactorChallengeController::class, 'store'])->middleware('throttle:6,1')->name('login.two-factor.store');
+    Route::post('/login/two-factor/resend', [TwoFactorChallengeController::class, 'resend'])->middleware('throttle:3,1')->name('login.two-factor.resend');
 
     Route::get('/register', [RegisterController::class, 'create'])->name('register');
     Route::post('/register', [RegisterController::class, 'store'])->middleware('throttle:5,1')->name('register.store');
@@ -105,6 +110,15 @@ Route::middleware(['auth', RoleMiddleware::class . ':' . UserRole::staffPipe()])
                 Route::post('/{makerCheckerRequest}/reject', [MakerCheckerController::class, 'reject'])->name('reject');
             });
 
+        // Operations: stuck payout resolution (finance officers, lender admins).
+        Route::middleware(RoleMiddleware::class . ':' . UserRole::approversPipe())
+            ->prefix('finance/payouts')
+            ->name('finance.payouts.')
+            ->group(function () {
+                Route::post('/{disbursement}/fail', [StuckPayoutResolutionController::class, 'markFailed'])->name('fail');
+                Route::post('/{disbursement}/reconcile', [StuckPayoutResolutionController::class, 'reconcile'])->name('reconcile');
+            });
+
         // Collections workbench list is read-only (GET only). The case page is read-only for viewers.
         Route::middleware(RoleMiddleware::class . ':' . UserRole::collectionsViewersPipe())
             ->prefix('collections')
@@ -119,15 +133,6 @@ Route::middleware(['auth', RoleMiddleware::class . ':' . UserRole::staffPipe()])
                             ->middleware('throttle:20,1')
                             ->name('promises.store');
                     });
-            });
-
-        // Payout resolution: approvers only (finance_officer, lender_admin).
-        Route::middleware(RoleMiddleware::class . ':' . UserRole::approversPipe())
-            ->prefix('finance/payouts')
-            ->name('finance.payouts.')
-            ->group(function () {
-                Route::post('/{disbursement}/fail', [StuckPayoutResolutionController::class, 'markFailed'])->name('fail');
-                Route::post('/{disbursement}/reconcile', [StuckPayoutResolutionController::class, 'reconcile'])->name('reconcile');
             });
     });
 
@@ -179,7 +184,7 @@ Route::middleware([
 Route::middleware([
     'auth',
     \Spatie\Permission\Middleware\RoleMiddleware::class . ':' . \App\Enums\UserRole::staffPipe(),
-    \Spatie\Permission\Middleware\PermissionMiddleware::class . ':' . \App\Enums\StaffPermission::StatementsView->value,
+    \Spatie\Permission\Middleware\PermissionMiddleware::class . ':statements.view',
 ])
     ->prefix('lender/borrowers/{borrower}/documents')
     ->name('lender.borrowers.documents.')

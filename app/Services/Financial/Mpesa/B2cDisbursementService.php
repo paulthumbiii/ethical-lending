@@ -27,7 +27,8 @@ final class B2cDisbursementService
     public function __construct(
         private readonly DarajaClient $darajaClient,
         private readonly SimSwapProtectionService $simSwapService,
-        private readonly GeneralLedgerService $glService
+        private readonly GeneralLedgerService $glService,
+        private readonly DarajaSecurityService $securityService
     ) {}
 
     /**
@@ -58,21 +59,21 @@ final class B2cDisbursementService
             // 1. Guard against SIM-Swap Fraud
             $this->simSwapService->assertPhoneIsSafeForDisbursement($phoneNumber, $mockSimSwapTimestamp);
 
-            // 2. Prepare Daraja B2C Payload
+            // 2. Prepare Daraja B2C Payload with Dynamic Security Credential and Callbacks
             $token = $this->darajaClient->getAccessToken();
             $url = $this->darajaClient->getBaseUrl() . '/mpesa/b2c/v1/paymentrequest';
             $originatorConversationId = 'B2C-' . strtoupper(Str::random(12));
 
             $payload = [
                 'InitiatorName'            => (string) config('mpesa.initiator_name', 'testapi'),
-                'SecurityCredential'       => (string) config('mpesa.security_credential', 'testcredential'),
+                'SecurityCredential'       => $this->securityService->resolveSecurityCredential(),
                 'CommandID'                => 'BusinessPayment',
                 'Amount'                   => (int) round((float) $lockedLoan->principal_disbursed),
                 'PartyA'                   => (string) config('mpesa.b2c_shortcode', '600000'),
                 'PartyB'                   => $phoneNumber,
                 'Remarks'                  => 'Loan Disbursement ' . $lockedLoan->loan_number,
-                'QueueTimeOutURL'          => url('/api/v1/mpesa/b2c-timeout'),
-                'ResultURL'                => url('/api/v1/mpesa/b2c-result'),
+                'QueueTimeOutURL'          => $this->securityService->resolveCallbackUrl('/api/v1/mpesa/b2c-timeout'),
+                'ResultURL'                => $this->securityService->resolveCallbackUrl('/api/v1/mpesa/b2c-result'),
                 'Occasion'                 => 'Disbursement',
                 'OriginatorConversationID' => $originatorConversationId,
             ];
@@ -178,10 +179,10 @@ final class B2cDisbursementService
                 // Double-Entry GL Posting: Debit Loans Receivable, Credit M-Pesa Settlement
                 $this->glService->recordLoanDisbursementPosting($loan, (string) $loan->principal_disbursed);
 
-                // Processing fees are added on top of the principal.
+                // Processing fees charged to balance
                 $this->chargeFees($loan, $transactionId);
 
-                // Repayment schedule (after fees, so it uses what the ledger really charged).
+                // Repayment schedule generated
                 $this->createSchedule($loan);
 
                 // Cryptographically chained Outbox Event
@@ -211,7 +212,6 @@ final class B2cDisbursementService
                     'retry_count'         => 0,
                 ]);
 
-                // Tell the borrower. Display-only formatting; a failure here never undoes the payout record.
                 app(BorrowerNotificationService::class)->notify(
                     (int) $loan->borrower_id,
                     'loan_disbursed',
@@ -223,7 +223,7 @@ final class B2cDisbursementService
                     )
                 );
             } else {
-                // FAILURE from Safaricom (e.g. Insufficient Utility Balance)
+                // FAILURE from Safaricom
                 $disbursement->update([
                     'status'               => 'failed',
                     'response_code'        => (string) $resultCode,
@@ -235,11 +235,6 @@ final class B2cDisbursementService
         });
     }
 
-    /**
-     * Charges the loan's fees in their own savepoint. The money has already gone out
-     * by the time this runs, so a fee problem must never undo the disbursement record.
-     * If it fails, the fee is rolled back, the failure is audited and logged, and staff fix it by hand.
-     */
     private function chargeFees(Loan $loan, string $receipt): void
     {
         try {
@@ -263,10 +258,6 @@ final class B2cDisbursementService
         }
     }
 
-    /**
-     * Builds the repayment schedule in its own savepoint. The money has already gone out,
-     * so a schedule problem is logged and never undoes the payout record.
-     */
     private function createSchedule(Loan $loan): void
     {
         try {
@@ -276,9 +267,6 @@ final class B2cDisbursementService
         }
     }
 
-    /**
-     * Finds the disbursement a callback belongs to. An empty id never matches anything.
-     */
     private function findDisbursement(string $originatorConversationId, string $conversationId): MpesaB2cDisbursement
     {
         if ($originatorConversationId === '' && $conversationId === '') {

@@ -10,6 +10,7 @@ use App\Models\MpesaB2cDisbursement;
 use App\Services\Financial\Mpesa\B2cDisbursementService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 final class StuckPayoutResolutionController extends Controller
@@ -19,8 +20,8 @@ final class StuckPayoutResolutionController extends Controller
     }
 
     /**
-     * Marks a stuck disbursement as failed, releasing the loan's double-send lock
-     * so finance officers can safely re-attempt payout.
+     * Marks an initiated disbursement as failed when confirmed that money was not sent.
+     * This releases the double-send guard and allows finance to retry.
      */
     public function markFailed(Request $request, MpesaB2cDisbursement $disbursement): RedirectResponse
     {
@@ -28,32 +29,42 @@ final class StuckPayoutResolutionController extends Controller
             'reason' => ['required', 'string', 'min:5', 'max:500'],
         ]);
 
-        if ($disbursement->status !== 'initiated') {
-            return back()->withErrors(['resolution' => 'Only initiated disbursements can be marked as failed.']);
-        }
+        return DB::transaction(function () use ($disbursement, $validated): RedirectResponse {
+            /** @var MpesaB2cDisbursement $locked */
+            $locked = MpesaB2cDisbursement::query()
+                ->where('id', $disbursement->id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $disbursement->update([
-            'status'               => 'failed',
-            'response_description' => 'Manually marked failed by finance: ' . $validated['reason'],
-        ]);
+            if ($locked->status !== 'initiated') {
+                return back()->withErrors(['payout' => "Disbursement #{$locked->id} is already {$locked->status} and cannot be marked failed."]);
+            }
 
-        AuditTrail::create([
-            'user_id'        => auth()->id(),
-            'action'         => 'PAYOUT_MARKED_FAILED',
-            'auditable_type' => MpesaB2cDisbursement::class,
-            'auditable_id'   => $disbursement->id,
-            'old_values'     => ['status' => 'initiated'],
-            'new_values'     => ['status' => 'failed', 'reason' => $validated['reason']],
-            'ip_address'     => request()->ip() ?? '127.0.0.1',
-            'user_agent'     => request()->userAgent() ?? 'System/CLI',
-        ]);
+            $locked->update([
+                'status'               => 'failed',
+                'response_description' => 'Marked failed by finance: ' . $validated['reason'],
+            ]);
 
-        return back()->with('status', "Disbursement #{$disbursement->id} marked as failed. The payout lock for Loan {$disbursement->loan?->loan_number} has been released.");
+            AuditTrail::create([
+                'user_id'        => auth()->id(),
+                'action'         => 'PAYOUT_MARKED_FAILED',
+                'auditable_type' => MpesaB2cDisbursement::class,
+                'auditable_id'   => $locked->id,
+                'old_values'     => ['status' => 'initiated'],
+                'new_values'     => ['status' => 'failed', 'reason' => $validated['reason']],
+                'ip_address'     => request()->ip() ?? '127.0.0.1',
+                'user_agent'     => request()->userAgent() ?? 'System/CLI',
+            ]);
+
+            $loanNumber = $locked->loan?->loan_number ?? "Loan #{$locked->loan_id}";
+
+            return back()->with('status', "Disbursement #{$locked->id} marked as failed. The double-send hold for {$loanNumber} has been released.");
+        });
     }
 
     /**
-     * Manually reconciles a stuck disbursement using the verified Safaricom M-Pesa receipt code.
-     * Completes the full disbursement callback flow (ledger debit, GL posting, fee charges, schedule).
+     * Manually reconciles an initiated disbursement when the borrower received the funds
+     * but the asynchronous Safaricom callback was lost or timed out.
      */
     public function reconcile(Request $request, MpesaB2cDisbursement $disbursement): RedirectResponse
     {
@@ -62,41 +73,43 @@ final class StuckPayoutResolutionController extends Controller
             'reason'         => ['required', 'string', 'min:5', 'max:500'],
         ]);
 
-        if ($disbursement->status !== 'initiated') {
-            return back()->withErrors(['resolution' => 'Only initiated disbursements can be reconciled.']);
-        }
+        $transactionId = strtoupper(trim((string) $validated['transaction_id']));
 
-        $receipt = strtoupper($validated['transaction_id']);
+        if ($disbursement->status !== 'initiated') {
+            return back()->withErrors(['payout' => "Disbursement #{$disbursement->id} is already {$disbursement->status}."]);
+        }
 
         try {
             $this->b2c->processCallback([
                 'Result' => [
                     'ResultCode'               => 0,
-                    'ResultDesc'               => 'Manually reconciled: ' . $validated['reason'],
+                    'ResultDesc'               => 'Manually reconciled by finance: ' . $validated['reason'],
                     'OriginatorConversationID' => (string) $disbursement->originator_conversation_id,
                     'ConversationID'           => (string) ($disbursement->conversation_id ?? ''),
-                    'TransactionID'            => $receipt,
+                    'TransactionID'            => $transactionId,
                 ],
             ]);
+
+            AuditTrail::create([
+                'user_id'        => auth()->id(),
+                'action'         => 'PAYOUT_MANUALLY_RECONCILED',
+                'auditable_type' => MpesaB2cDisbursement::class,
+                'auditable_id'   => $disbursement->id,
+                'old_values'     => ['status' => 'initiated'],
+                'new_values'     => [
+                    'status'         => 'successful',
+                    'transaction_id' => $transactionId,
+                    'reason'         => $validated['reason'],
+                ],
+                'ip_address'     => request()->ip() ?? '127.0.0.1',
+                'user_agent'     => request()->userAgent() ?? 'System/CLI',
+            ]);
         } catch (Throwable $e) {
-            return back()->withErrors(['resolution' => 'Reconciliation failed: ' . $e->getMessage()]);
+            return back()->withErrors(['payout' => 'Reconciliation failed: ' . $e->getMessage()]);
         }
 
-        AuditTrail::create([
-            'user_id'        => auth()->id(),
-            'action'         => 'PAYOUT_MANUALLY_RECONCILED',
-            'auditable_type' => MpesaB2cDisbursement::class,
-            'auditable_id'   => $disbursement->id,
-            'old_values'     => ['status' => 'initiated'],
-            'new_values'     => [
-                'status'         => 'successful',
-                'transaction_id' => $receipt,
-                'reason'         => $validated['reason'],
-            ],
-            'ip_address'     => request()->ip() ?? '127.0.0.1',
-            'user_agent'     => request()->userAgent() ?? 'System/CLI',
-        ]);
+        $loanNumber = $disbursement->loan?->loan_number ?? "Loan #{$disbursement->loan_id}";
 
-        return back()->with('status', "Disbursement #{$disbursement->id} reconciled with M-Pesa Receipt {$receipt}. Loan {$disbursement->loan?->loan_number} is now marked Disbursed.");
+        return back()->with('status', "Disbursement #{$disbursement->id} successfully reconciled with receipt {$transactionId}. {$loanNumber} is now marked Disbursed.");
     }
 }
